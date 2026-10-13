@@ -1,0 +1,11 @@
+numpy==2.5.3
+pandas==3.0.5
+pyarrow==26.0.0
+scipy==1.18.1
+scikit-learn==1.9.1
+torch==2.14.1
+lightgbm==4.7.0
+xgboost==3.4.1
+catboost==1.2.10
+tabpfn==9.1.0
+quantile-forest==1.4.2

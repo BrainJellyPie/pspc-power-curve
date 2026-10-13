@@ -1,0 +1,8 @@
+data/
+results/
+results_test/
+paper_tables.txt
+experiment_data.npy
+experiment_data.json
+catboost_info/
+__pycache__/
