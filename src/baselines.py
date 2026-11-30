@@ -266,7 +266,9 @@ def fit_tabpfn(fit, cal, seed):
     m = TabPFNRegressor(device='cpu', model_path=TABPFN_CKPT, n_estimators=2, random_state=seed,
                         ignore_pretraining_limits=True, fit_mode='fit_with_cache')
     m.fit(_X(f, RAW_FEATS), f['y'].values)
-    return _abs_conf(lambda df: m.predict(_X(df, RAW_FEATS)), cal)
+    # test rows are predicted independently given the training set, so chunking leaves the predictions unchanged
+    pf = lambda df: np.concatenate([m.predict(_X(df.iloc[i:i + 4000], RAW_FEATS)) for i in range(0, len(df), 4000)])
+    return _abs_conf(pf, cal)
 
 
 class _LSTMNet(torch.nn.Module):
@@ -306,6 +308,138 @@ def fit_lstm(fit, cal, seed):
             return net(a, b).numpy().astype(float)
     return _abs_conf(pf, cal)
 
+
+# ---------------- physics-structured references: learned apparent Cp + rotor scaling + rated clipping ----------------
+RHO0_ = 1.225
+CP_MAX = 0.7
+
+
+def _flux(df):
+    """per-unit available power at the normalized wind speed, rho0 A v_n^3 / (2 P_r)."""
+    vn = np.maximum(df['ws_n'].values, 0.0)
+    return 0.5 * RHO0_ * df['area'].values * vn ** 3 / (df['rated_kw'].values * 1000.0)
+
+
+def _cp_train(fit):
+    """records below rated power (y < 0.95) and above 1 m/s; Cp target y / flux, loss weight flux^2, so that
+    a squared error in Cp equals the squared error in per-unit power."""
+    m = (fit['y'].values < 0.95) & (fit['ws_n'].values > 1.0)
+    f = fit[m]
+    fl = _flux(f)
+    cp = np.clip(f['y'].values / np.maximum(fl, 1e-6), -0.2, CP_MAX)
+    return f, cp, fl ** 2
+
+
+def _cp_power(df, cp_fn, gamma=1.0):
+    cp = np.clip(cp_fn(df), 0.0, CP_MAX)
+    return np.minimum(1.0, gamma * cp * _flux(df))
+
+
+def _with_gamma(predict, gamma_fn):
+    """Attach the power with a scaled coefficient curve, used for the physical recalibration at a new farm."""
+    predict.gamma_fn = gamma_fn
+    return predict
+
+
+def fit_cp_bins(fit, cal, seed):
+    f, cp, w = _cp_train(fit)
+    v = f['ws_n'].values
+    edges = np.arange(0.0, 30.01, 0.5)
+    idx = np.digitize(v, edges) - 1
+    centers, vals = [], []
+    for b in range(len(edges) - 1):
+        m = idx == b
+        if m.sum() >= 3:
+            centers.append(v[m].mean()); vals.append(np.sum(w[m] * cp[m]) / max(np.sum(w[m]), 1e-12))
+    centers, vals = np.array(centers), np.array(vals)
+    cpf = lambda d: np.interp(d['ws_n'].values, centers, vals)
+    return _with_gamma(_abs_conf(lambda df: _cp_power(df, cpf), cal), lambda df, g: _cp_power(df, cpf, g))
+
+
+def fit_cp_spline(fit, cal, seed):
+    f, cp, w = _cp_train(fit)
+    m = make_pipeline(SplineTransformer(n_knots=20, degree=3, extrapolation='constant'), Ridge(alpha=1e-3))
+    m.fit(f[['ws_n']].values, cp, ridge__sample_weight=w)
+    cpf = lambda d: m.predict(d[['ws_n']].values)
+    return _with_gamma(_abs_conf(lambda df: _cp_power(df, cpf), cal), lambda df, g: _cp_power(df, cpf, g))
+
+
+def fit_cp_gbdt(fit, cal, seed):
+    f, cp, w = _cp_train(fit)
+    feats = ['ws_n', 'ti']
+    m = _lgb(seed)
+    m.fit(_X(f, feats), cp, sample_weight=w)
+    cpf = lambda d: m.predict(_X(d, feats))
+    return _with_gamma(_abs_conf(lambda df: _cp_power(df, cpf), cal), lambda df, g: _cp_power(df, cpf, g))
+
+
+# ---- specification-based parametric power curve (Saint-Drenan et al., Renewable Energy 157 (2020) 754-768),
+# with the default settings of the authors' published model: Cp(lambda) of Dai et al. (2016) at zero pitch, optimal
+# tip speed ratio bounded by the rotor-speed limits rMin = 188.8 D^-0.7081 and rMax = 793.7 D^-0.8504 rpm,
+# conversion efficiency 0.99 x 0.986 x 0.97 x 0.97, rated-power limit, rotor-equivalent wind speed with shear
+# exponent 0.15, Gaussian turbulence smoothing with sigma = TI v (here the measured TI of each record), cut-in 3 m/s
+# and cut-out 25 m/s. Only the rated power, rotor diameter and hub height of the target turbine enter the curve.
+def _sd_cp_dai(tsr):
+    c1, c2, c6, c7, c10 = 0.22, 120.0, 5.0, 12.5, 0.035
+    tsr = np.maximum(1e-4, tsr)
+    li = 1.0 / (1.0 / tsr - c10)
+    return np.maximum(0.0, c1 * (c2 / li - c6) * np.exp(-c7 / li))
+
+
+def _sd_raw_curve(d_rot, p_nom_kw, z_hub, shear=0.15):
+    r = d_rot / 2.0
+    vtip_min = 188.8 * d_rot ** (-0.7081) * 2 * np.pi * r / 60.0
+    vtip_max = 793.7 * d_rot ** (-0.8504) * 2 * np.pi * r / 60.0
+    grid = np.arange(0.0, 12.0, 0.001)
+    cpg = _sd_cp_dai(grid)
+    tsr_opt = grid[cpg == cpg.max()].mean()
+    eff = (1 - 0.01) * (1 - 0.014) * (1 - 0.03) * (1 - 0.03)
+    n = 2000
+    dz = d_rot / n
+    zi = z_hub + np.linspace(-r + dz / 2, r - dz / 2, n)
+    seg = 2 * np.sqrt(np.maximum(r ** 2 - (zi - z_hub) ** 2, 0.0)) * dz
+    k_rews = (np.sum(seg / seg.sum() * (zi / z_hub) ** (3 * shear))) ** (1.0 / 3.0)
+    v = np.arange(0.0, 40.0, 0.01)
+    vtip = np.minimum(vtip_max, np.maximum(vtip_min, tsr_opt * v))
+    tsr = np.where(v > 0, vtip / np.maximum(v, 1e-9), 0.0)
+    cp0 = np.maximum(0.0, eff * _sd_cp_dai(tsr))
+    pin = 0.5 * 1.225 * np.pi * r ** 2 * v ** 3 / 1000.0
+    pu = np.where(pin > 0, cp0 * pin, 0.0) / p_nom_kw
+    p = np.minimum(pu, 1.0)
+    return v, p, k_rews, pu
+
+
+def fit_sd_spec(fit, cal, seed):
+    """No fitting: the curve follows from the specification of the turbine in each record. The split-conformal
+    band width comes from the calibration records, as for the other deterministic baselines."""
+    xg, wg = np.polynomial.hermite.hermgauss(11)
+    cache = {}
+
+    def pred_fn(df, gamma=1.0):
+        out = np.zeros(len(df))
+        key_cols = (df['rotor_d'].round(3).astype(str) + '|' + df['rated_kw'].round(3).astype(str) + '|' +
+                    df['hub_h'].round(3).astype(str)).values
+        for key in np.unique(key_cols):
+            if key not in cache:
+                d_rot, p_nom, z_hub = map(float, key.split('|'))
+                cache[key] = _sd_raw_curve(d_rot, p_nom, z_hub)
+            v, p, k, pu = cache[key]
+            sel = key_cols == key
+            u = k * np.maximum(df['ws_n'].values[sel], 0.0)
+            sig = np.maximum(df['ti'].values[sel], 0.0) * u
+            pts = u[:, None] + np.sqrt(2.0) * sig[:, None] * xg[None, :]
+            if gamma == 1.0:
+                pw = np.interp(pts, v, p, left=0.0, right=1.0)
+            else:   # power coefficient scaled by gamma (CpMax scaling of the parametric model)
+                pw = np.minimum(1.0, gamma * np.interp(pts, v, pu, left=0.0, right=pu[-1]))
+            pt = (pw * wg[None, :]).sum(1) / np.sqrt(np.pi)
+            pt[(u < 3.0) | (u > 25.0)] = 0.0
+            out[sel] = pt
+        return out
+    return _with_gamma(_abs_conf(pred_fn, cal), lambda df, g: pred_fn(df, g))
+
+
+PHYS_REFS = {'Cp-Bins': fit_cp_bins, 'Cp-Spline': fit_cp_spline, 'Cp-GBDT': fit_cp_gbdt, 'SD-Spec': fit_sd_spec}
 
 BASELINES = {
     'IEC-Bin': fit_iec_bin,

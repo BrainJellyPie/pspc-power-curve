@@ -2,7 +2,7 @@
 
 Options used by the additional studies (inactive by default):
   * knot spacing ('knot_h') and Gauss-Hermite order ('gh_n') are configurable (sensitivity study);
-  * an apparent-Cp scale gamma (log_gamma = 0 -> factor 1, not trained in fit) used only by adapt() (commissioning study);
+  * an apparent-Cp scale gamma (log_gamma = 0 -> factor 1, not trained in fit) used only by adapt() (recalibration at a new farm);
   * predict_levels() returns split-conformal bands at several nominal levels from the stored scores.
 
 Mean model
@@ -26,7 +26,8 @@ V_CUTOUT = 25.0
 
 DEFAULT_CFG = dict(dens=True, ticonv=True, shape=True, nondim=True, resid=True, bounded=True,
                    lam1=1e-3, lam2=3e-2, lam_mono=10.0, lam_kappa=1e-3, cutin=True, resid_new_site=False, huber=0.05, B=0.10, supp_scale=0.05,
-                   knot_h=0.5, gh_n=11, ci_wspan=1.5,
+                   knot_h=0.5, gh_n=11, ci_wspan=1.5, temp_supp=False, temp_scale=2.0,
+                   recal_prior=0.3, recal_var=True, var_floor=0.005,
                    resid_feats=('u', 'ti', 'sin_dir', 'cos_dir', 'temp', 'yaw_err', 'mu_phys'),
                    lgb_params=dict(n_estimators=300, learning_rate=0.05, num_leaves=15, min_child_samples=40,
                                    reg_lambda=1.0, subsample=0.8, subsample_freq=1, colsample_bytree=0.9,
@@ -105,7 +106,8 @@ class PhysCurve:
         kv = self.knot_values()
         vv = torch.clamp(v, min=0.0)
         if self.cfg['nondim']:
-            cp = _interp_knots(self.knots, kv, vv)
+            v_id = getattr(self, 'v_id', None)
+            cp = _interp_knots(self.knots, kv, torch.clamp(vv, max=v_id) if v_id is not None else vv)
             if self._use_gamma():
                 cp = cp * torch.exp(self.log_gamma[0])
                 if self.cfg['shape']:
@@ -235,6 +237,7 @@ class PSPC:
         if c['resid']:
             X, u = self._resid_X(fit_df, mu_fit)
             self.u_lo, self.u_hi = np.quantile(u, 0.005), np.quantile(u, 0.995)
+            self.t_lo, self.t_hi = np.quantile(fit_df['temp'].values, 0.005), np.quantile(fit_df['temp'].values, 0.995)
             params = dict(c['lgb_params']); params['random_state'] = self.seed
             self.res_model = lgb.LGBMRegressor(**params)
             self.res_model.fit(X, fit_df['y'].values - mu_fit)
@@ -247,6 +250,7 @@ class PSPC:
         muB, dB, sB = self._mean_and_deriv(hB)
         self.scores = np.sort(np.abs(hB['y'].values - muB) / self._sd(dB, sB))
         self.qhat = conf_q(self.scores, ALPHA)
+        self.qreg = self._region_q(hB, np.abs(hB['y'].values - muB) / self._sd(dB, sB), self.qhat)
         # residual is site-specific: a new farm gets the physics-only mean with its own calibration
         self.train_farms = set(fit_df['farm'].unique())
         self.var_par_phys, self.qhat_phys, self.scores_phys = self.var_par, self.qhat, self.scores
@@ -258,13 +262,29 @@ class PSPC:
             muB, dB, sB = self._mean_and_deriv(hB)
             self.scores_phys = np.sort(np.abs(hB['y'].values - muB) / self._sd(dB, sB))
             self.qhat_phys = conf_q(self.scores_phys, ALPHA)
+            self.qreg_phys = self._region_q(hB, np.abs(hB['y'].values - muB) / self._sd(dB, sB), self.qhat_phys)
             self.var_par, self.res_model = vp, rm
+        else:
+            self.qreg_phys = self.qreg
         return self
+
+    # ------------- conformal quantile per operating region (variant 'mondrian') -------------
+    REGION_EDGES = (4.0, 9.0, 12.0)
+
+    def _region(self, df):
+        return np.digitize(df['ws_n'].values, self.REGION_EDGES)
+
+    def _region_q(self, df, sc, q_all, n_min=30):
+        reg = self._region(df)
+        return np.array([conf_q(np.sort(sc[reg == k]), ALPHA) if (reg == k).sum() >= n_min else q_all for k in range(4)])
 
     # ------------- few-shot recalibration at a new farm -------------
     def adapt(self, fit_t, cal_t):
         """Refit only the apparent-Cp scale gamma and the TI scale kappa on target records (physics mean; the
-        residual is off at a new farm), then recompute the physics-only split-conformal quantile on cal_t."""
+        residual is off at a new farm), with a Gaussian prior that pulls log gamma towards 0 and log kappa towards its
+        source value and whose weight is recal_prior divided by the number of days that fit_t spans (at least 0.25).
+        Then refit the three variance parameters on fit_t (constant term at least var_floor) and recompute the
+        physics-only split-conformal quantile on cal_t."""
         c = self.cfg
         cur = self.curve
         cur._adapting = True
@@ -274,6 +294,9 @@ class PSPC:
         area = _t(fit_t['area'].values)
         pr = _t(fit_t['rated_kw'].values * 1000.0)
         th0, ci0 = cur.theta.detach().clone(), cur.ci_raw.detach().clone()
+        log_k_src = float(np.log(cur.kappa().item()))
+        span = (fit_t['time'].max() - fit_t['time'].min()).total_seconds() / 86400.0 if 'time' in fit_t else 1.0
+        lam = c.get('recal_prior', 0.0) / max(span, 0.25)
         params = [cur.log_gamma] + ([cur.kraw] if c['ticonv'] else [])
         opt = torch.optim.LBFGS(params, lr=1.0, max_iter=200, tolerance_grad=1e-9, tolerance_change=1e-12,
                                 history_size=20, line_search_fn='strong_wolfe')
@@ -282,9 +305,10 @@ class PSPC:
         def closure():
             opt.zero_grad()
             mu = cur.mean(v, sig, area, pr)
-            loss = hub(mu, y) / 0.05
+            loss = hub(mu, y) / 0.05 + lam * cur.log_gamma[0] ** 2
             if c['ticonv']:
                 loss = loss + c.get('lam_kappa', 0.0) * (cur.kappa()[0] - 1.0) ** 2
+                loss = loss + lam * (torch.log(cur.kappa()[0]) - log_k_src) ** 2
             loss.backward()
             return loss
         opt.step(closure)
@@ -293,9 +317,15 @@ class PSPC:
         self._vr_cache = {}
         rm, self.res_model = self.res_model, None
         vp, self.var_par = self.var_par, self.var_par_phys
+        if c.get('recal_var', False):
+            mu_f, d_f, s_f = self._mean_and_deriv(fit_t)
+            a_, b_, c_ = self._nll_fit(d_f, s_f, fit_t['y'].values - mu_f)
+            self.var_par_phys = np.array([a_, b_, max(c_, c.get('var_floor', 0.0))])
+            self.var_par = self.var_par_phys
         mu_c, d_c, s_c = self._mean_and_deriv(cal_t)
         self.scores_phys = np.sort(np.abs(cal_t['y'].values - mu_c) / self._sd(d_c, s_c))
         self.qhat_phys = conf_q(self.scores_phys, ALPHA)
+        self.qreg_phys = self._region_q(cal_t, np.abs(cal_t['y'].values - mu_c) / self._sd(d_c, s_c), self.qhat_phys)
         self.var_par, self.res_model = vp, rm
         return self
 
@@ -330,6 +360,10 @@ class PSPC:
             B = self.cfg['B']
             dist = np.maximum(0.0, np.maximum(u - self.u_hi, self.u_lo - u))
             w = np.exp(-(dist / self.cfg['supp_scale']) ** 2)
+            if self.cfg.get('temp_supp', False):
+                T = df['temp'].values
+                dT = np.maximum(0.0, np.maximum(T - self.t_hi, self.t_lo - T))
+                w = w * np.exp(-(dT / self.cfg['temp_scale']) ** 2)
             g = B * np.tanh(g / B) * w
         return mu_phys + g
 
@@ -358,7 +392,11 @@ class PSPC:
 
     def predict(self, df):
         mu, sd, newp = self._core(df)
-        q = np.where(newp, self.qhat_phys, self.qhat)
+        if self.cfg.get('mondrian', False):
+            reg = self._region(df)
+            q = np.where(newp, self.qreg_phys[reg], self.qreg[reg])
+        else:
+            q = np.where(newp, self.qhat_phys, self.qhat)
         self._last = (mu, sd, newp)
         return mu, mu - q * sd, mu + q * sd
 
@@ -368,6 +406,28 @@ class PSPC:
         for a in alphas:
             q = np.where(newp, conf_q(self.scores_phys, a), conf_q(self.scores, a))
             out.append((mu - q * sd, mu + q * sd))
+        return out
+
+    # ------------- residual diagnostics -------------
+    def resid_diag(self, df):
+        """Size of the site correction on df (a farm seen in training): quantiles of |correction|, share of records
+        near the bound, share of the physics-model error variance removed, and mean correction per 30-degree
+        wind-direction sector."""
+        if self.res_model is None or not df['farm'].isin(self.train_farms).all():
+            return None
+        if not hasattr(self, '_vr_cache'):
+            self._vr_cache = {}
+        mu_phys = self._phys(df).numpy()
+        mu = self._final_mean(df, mu_phys)
+        corr = mu - mu_phys
+        y = df['y'].values
+        B = self.cfg['B']
+        sec = (np.floor(((df['wdir'].values % 360.0)) / 30.0)).astype(int) if 'wdir' in df else np.zeros(len(y), int)
+        out = {'abs_q50': float(np.quantile(np.abs(corr), 0.5)), 'abs_q90': float(np.quantile(np.abs(corr), 0.9)),
+               'abs_q99': float(np.quantile(np.abs(corr), 0.99)), 'frac_near_bound': float(np.mean(np.abs(corr) > 0.9 * B)),
+               'mse_phys': float(np.mean((y - mu_phys) ** 2)), 'mse_full': float(np.mean((y - mu) ** 2)),
+               'sector_mean': [float(corr[sec == k].mean()) if (sec == k).sum() >= 20 else None for k in range(12)],
+               'sector_n': [int((sec == k).sum()) for k in range(12)]}
         return out
 
     # ------------- reporting -------------

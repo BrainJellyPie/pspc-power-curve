@@ -27,16 +27,23 @@ LAGS = ['ws_lag5', 'ws_lag4', 'ws_lag3', 'ws_lag2', 'ws_lag1', 'ws']
 TASKS = ['K-P1', 'P-P1', 'K-P2', 'P-P2', 'K-P3', 'P-P3', 'K>P-P4', 'P>K-P4', 'K-P5', 'P-P5']
 # Altahullion tasks
 TASKS_A = ['A-P1', 'A-P2', 'A-P3', 'A-P5', 'K>A-P4', 'P>A-P4', 'A>K-P4', 'A>P-P4']
+# additional sites used only as unseen target farms: SMARTEOLE (S, Senvion MM82 as at Penmanshiel) and
+# Hill of Towie (H, Siemens SWT-2.3-VS-82, same rotor diameter as MM82 and another rated power)
+TASKS_NEW = ['K>S-P4', 'P>S-P4', 'A>S-P4', 'K>H-P4', 'P>H-P4', 'A>H-P4']
 A_WARM = (9, 10)
 A_COLD = (12, 1, 2)
 
 _CACHE = {}
+# Altahullion records no yaw-misalignment signal (constant 0). For transfers from Altahullion the target
+# yaw signal is set to the same constant, so that no method receives an input that was constant in training.
+HARMONIZE_YAW = True
 
 
 def load_farm(code):
     if code in _CACHE:
         return _CACHE[code]
-    fn = {'K': 'kelmarsh.pkl', 'P': 'penmanshiel.pkl', 'A': 'altahullion.pkl'}[code]
+    fn = {'K': 'kelmarsh.pkl', 'P': 'penmanshiel.pkl', 'A': 'altahullion.pkl', 'S': 'smarteole.pkl',
+          'H': 'hilloftowie.pkl', 'U': 'hilloftowie_aero.pkl'}[code]
     d = pd.read_pickle(os.path.join(PROC, fn))
     d = d[d['valid']].copy().reset_index(drop=True)
     d['y'] = d['p_norm'].astype(float)
@@ -83,6 +90,8 @@ def make_task(task, seed, n_train=N_TRAIN, n_win=N_WIN):
     cal = tr.iloc[np.sort(perm[:n_cal])].copy()
     fit = tr.iloc[np.sort(perm[n_cal:])].copy()
     te = _windows(te_pool, rng, n_win)
+    if HARMONIZE_YAW and task[1] == '>' and task[0] == 'A':
+        te = te.assign(yaw_err=0.0)
     return fit, cal, te
 
 
@@ -157,7 +166,22 @@ LEVELS = (0.50, 0.60, 0.70, 0.80, 0.90, 0.95)
 BIN_EDGES = np.arange(0.0, 25.0001, 0.5)
 
 
-def evaluate(te, mu, lo, hi, predict_fn=None, level_bands=None, extended=True):
+def _strata(te, y, mu, err, cov_r):
+    """Errors and coverage per operating region, turbulence class and time of day."""
+    vn = te['ws_n'].values
+    hr = te['time'].dt.hour.values if 'time' in te else np.zeros(len(y), int)
+    tiv = te['ti'].values if 'ti' in te else np.full(len(y), np.nan)
+    masks = {
+        'reg_cutin': vn < 4.0, 'reg_partial': (vn >= 4.0) & (vn < 9.0), 'reg_transition': (vn >= 9.0) & (vn < 12.0),
+        'reg_full': vn >= 12.0,
+        'ti_low': tiv < 0.08, 'ti_mid': (tiv >= 0.08) & (tiv < 0.14), 'ti_high': tiv >= 0.14,
+        'tod_day': (hr >= 9) & (hr < 17), 'tod_night': (hr >= 21) | (hr < 5),
+    }
+    return {k: {'n': int(m.sum()), 'sse': round(float((err[m] ** 2).sum()), 7), 'sy': round(float(y[m].sum()), 5),
+                'smu': round(float(mu[m].sum()), 5), 'cov': int(cov_r[m].sum())} for k, m in masks.items()}
+
+
+def evaluate(te, mu, lo, hi, predict_fn=None, level_bands=None, extended=True, strata=False):
     """te: test frame with y, ws, ws_n, win. mu/lo/hi in p.u. predict_fn not needed (power is not an input)."""
     y = te['y'].values
     err = mu - y
@@ -200,9 +224,22 @@ def evaluate(te, mu, lo, hi, predict_fn=None, level_bands=None, extended=True):
         res['bins'] = {'cnt': [int(c) for c in cnt], 'mu': bs(mu), 'y': bs(y), 'sse': bs(err ** 2)}
         if lo is not None:
             res['bins'].update({'lo': bs(lo), 'hi': bs(hi), 'cov': bs(((y >= lo) & (y <= hi)).astype(float))})
+        # per-window statistics (cluster bootstrap over turbines and weeks)
+        cov_r = ((y >= lo) & (y <= hi)).astype(float) if lo is not None else np.zeros_like(y)
+        dfe = pd.DataFrame({'win': te['win'].values, 'se': err ** 2, 'y': y, 'mu': mu, 'cov': cov_r})
+        gw = dfe.groupby('win', sort=True)
+        res['wins'] = {'id': [str(k) for k in gw.size().index], 'n': [int(v) for v in gw.size().values],
+                       'sse': [round(float(v), 7) for v in gw['se'].sum().values],
+                       'sy': [round(float(v), 5) for v in gw['y'].sum().values],
+                       'smu': [round(float(v), 5) for v in gw['mu'].sum().values],
+                       'cov': [int(v) for v in gw['cov'].sum().values]}
+        res['strata'] = _strata(te, y, mu, err, cov_r)
         if level_bands is not None:
             res['cov_levels'] = {f'{1 - a:.2f}': float(((y >= l) & (y <= h)).mean()) for a, (l, h) in level_bands.items()}
             res['wid_levels'] = {f'{1 - a:.2f}': float(np.mean(h - l)) for a, (l, h) in level_bands.items()}
+    if strata and not extended:
+        cov_r = ((y >= lo) & (y <= hi)).astype(float) if lo is not None else np.zeros_like(y)
+        res['strata'] = _strata(te, y, mu, err, cov_r)
     for dlt in DELTAS:
         s1 = s0 + dlt * sy  # mu - y(1-d) = (mu - y) + d*y
         tag = int(round(dlt * 100))
@@ -228,9 +265,13 @@ def make_fewshot(task, seed, n_win=N_WIN):
     assert task[1] == '>'
     fit, cal, _ = make_task(task, seed)
     tgt = load_farm(task[2]).sort_values('time').reset_index(drop=True)
-    t0 = tgt['time'].min().floor('D')
+    # commissioning starts on the first complete day of the record (at least half the median daily count)
+    daily = tgt.groupby(tgt['time'].dt.floor('D')).size()
+    t0 = daily[daily >= 0.5 * daily.median()].index[0]
     late = tgt[tgt['time'] >= t0 + pd.Timedelta(days=FS_HOLD)]
     te = _windows(late, np.random.default_rng(3000 + seed), n_win)
+    if HARMONIZE_YAW and task[0] == 'A':
+        te = te.assign(yaw_err=0.0); tgt = tgt.assign(yaw_err=0.0)
     return fit, cal, te, tgt, t0
 
 

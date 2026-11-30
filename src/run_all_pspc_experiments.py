@@ -24,7 +24,7 @@ import torch
 torch.set_num_threads(1)
 from common import (TASKS, TASKS_A, make_task, make_lc_task, make_fewshot, fewshot_split, evaluate, conf_q,
                     CLIP_LO, CLIP_HI, LEVELS, FS_DAYS, ALPHA)
-from baselines import BASELINES
+from baselines import BASELINES, PHYS_REFS
 from pspc import PSPC, PAPER_CFG
 
 ALL_TASKS = TASKS + TASKS_A
@@ -43,6 +43,8 @@ OURS = {
     'PSPC-noNondim': dict(PAPER_CFG, nondim=False),
     'PSPC-unbounded': dict(PAPER_CFG, bounded=False),
     'PSPC-residAll': dict(PAPER_CFG, resid_new_site=True),
+    'PSPC-tempW': dict(PAPER_CFG, temp_supp=True),       # support weight also on ambient temperature
+    'PSPC-mondrian': dict(PAPER_CFG, mondrian=True),     # conformal quantile per operating region
 }
 EXT_METHODS = ['PSPC', 'TabPFN-v2', 'GPR', 'CatBoost', 'XGB+phys', 'LGBM+phys', 'IEC-Bin', 'Logistic5']
 LC_TASKS = ['K-P1', 'A-P1', 'K>P-P4', 'P>A-P4', 'K-P5']
@@ -77,8 +79,11 @@ def fit_predict(m, fit, cal, te, seed, cfg_over=None, want_levels=True):
         src_area = float(fit['area'].iloc[0]); src_pr = float(fit['rated_kw'].iloc[0] * 1000)
         if src_area != tgt_area:
             extra['learned_src'] = model.learned_params(src_area, src_pr)
+        rd = model.resid_diag(te) if m == 'PSPC' else None
+        if rd is not None:
+            extra['resid_diag'] = rd
         return mu, lo, hi, bands, extra, model
-    pred = BASELINES[m](fit, cal, seed)
+    pred = (PHYS_REFS[m] if m in PHYS_REFS else BASELINES[m])(fit, cal, seed)
     mu, lo, hi = pred(te)
     bands = dict(zip(ALPHAS, pred.levels(te, ALPHAS))) if (want_levels and hasattr(pred, 'levels')) else None
     return mu, lo, hi, bands, extra, pred
@@ -117,7 +122,7 @@ def _timed(fn):
 
 # ------------------------------------------------------------------ main benchmark
 def run_main(a):
-    methods = a.methods or (list(BASELINES) + list(OURS))
+    methods = a.methods or (list(BASELINES) + list(PHYS_REFS) + list(OURS))
     done = _done(a.out)
     jobs = _shard([(t, s) for s in a.seeds for t in a.tasks], a.shard)   # seed-major order
     for task, seed in jobs:
@@ -164,7 +169,17 @@ def run_lc(a):
 
 # ------------------------------------------------------------------ commissioning (few-shot)
 def _recal_baseline(pred, m, r_fit, r_cal, te, mu_te_src):
-    """Affine recalibration a + b mu(x) on r_fit; abs (GPR: normalised) split-conformal on r_cal."""
+    """Affine recalibration a + b mu(x) on r_fit; abs (GPR: normalised) split-conformal on r_cal.
+    Rotor-scaled references (with gamma_fn) refit a scale factor of their power coefficient curve instead."""
+    if hasattr(pred, 'gamma_fn'):
+        from scipy.optimize import minimize_scalar
+        yf = r_fit['y'].values
+        res = minimize_scalar(lambda g: np.mean((yf - pred.gamma_fn(r_fit, g)) ** 2), bounds=(0.5, 1.5), method='bounded',
+                              options={'xatol': 1e-4})
+        g = float(res.x)
+        q = conf_q(np.abs(r_cal['y'].values - pred.gamma_fn(r_cal, g)), ALPHA)
+        mu = pred.gamma_fn(te, g)
+        return mu, mu - q, mu + q, {'gamma': g}
     mu_f = pred(r_fit)[0]
     A = np.column_stack([np.ones_like(mu_f), mu_f])
     coef, *_ = np.linalg.lstsq(A, r_fit['y'].values, rcond=None)
@@ -185,6 +200,8 @@ def run_fewshot(a):
         for m in EXT_METHODS:
             # ---- source model (zero-shot), fitted once per (task, seed, method)
             key0 = f'fs|{task}|{seed}|0|zero|{m}'
+            if key0 in done and all(f'fs|{task}|{seed}|{d}|{rg}|{m}' in done for d in FS_DAYS[1:] for rg in ('recal', 'target')):
+                continue
             try:
                 (mu_s, lo_s, hi_s, _, extra, model), dt, dc = _timed(lambda: fit_predict(m, fit, cal, te, seed, want_levels=False))
                 ok_src = True
@@ -192,7 +209,7 @@ def run_fewshot(a):
                 ok_src = False; err = f'fail: {type(e).__name__}: {e}'
             if key0 not in done:
                 if ok_src:
-                    res = evaluate(te, *_clip(mu_s, lo_s, hi_s), extended=False); st = 'ok'
+                    res = evaluate(te, *_clip(mu_s, lo_s, hi_s), extended=False, strata=True); st = 'ok'
                 else:
                     res, st, dt, dc = {}, err, float('nan'), float('nan')
                 _write(a.out, dict(key=key0, study='fewshot', task=task, seed=seed, days=0, regime='zero', method=m,
@@ -208,13 +225,13 @@ def run_fewshot(a):
                         if len(r_fit) < 20 or len(r_cal) < 20:
                             raise RuntimeError(f'too few target records ({len(adapt_all)})')
                         t1, c1 = time.time(), time.process_time()
-                        if m == 'PSPC':
+                        if m.startswith('PSPC'):
                             mdl = copy.deepcopy(model).adapt(r_fit, r_cal)
                             mu, lo, hi = mdl.predict(te)
                             info = {'gamma': float(np.exp(mdl.curve.log_gamma.item())), 'kappa': float(mdl.curve.kappa().item())}
                         else:
                             mu, lo, hi, info = _recal_baseline(model, m, r_fit, r_cal, te, mu_s)
-                        res = evaluate(te, *_clip(mu, lo, hi), extended=False); st = 'ok'
+                        res = evaluate(te, *_clip(mu, lo, hi), extended=False, strata=True); st = 'ok'
                         dt2, dc2 = time.time() - t1, time.process_time() - c1
                     except Exception as e:
                         res, info, st, dt2, dc2 = {}, {}, f'fail: {type(e).__name__}: {e}', float('nan'), float('nan')
@@ -227,7 +244,7 @@ def run_fewshot(a):
                         if len(t_fit) < 40 or len(t_cal) < 10:
                             raise RuntimeError(f'too few target records ({len(adapt_all)})')
                         (mu, lo, hi, _, _, _), dt3, dc3 = _timed(lambda: fit_predict(m, t_fit, t_cal, te, seed, want_levels=False))
-                        res = evaluate(te, *_clip(mu, lo, hi), extended=False); st = 'ok'
+                        res = evaluate(te, *_clip(mu, lo, hi), extended=False, strata=True); st = 'ok'
                     except Exception as e:
                         res, st, dt3, dc3 = {}, f'fail: {type(e).__name__}: {e}', float('nan'), float('nan')
                     _write(a.out, dict(key=key, study='fewshot', task=task, seed=seed, days=d, regime='target', method=m,
